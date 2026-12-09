@@ -1,0 +1,983 @@
+name: Build PixelPet
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v3
+        with: { gradle-version: 8.7 }
+      - name: Generate project
+        run: |
+          mkdir -p pixelpet
+          cd pixelpet
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "PixelPet"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF'
+          plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
+          android {
+              namespace = "com.example.pixelpet"
+              compileSdk = 34
+              defaultConfig { applicationId = "com.example.pixelpet"; minSdk = 26; targetSdk = 34; versionCode = 1; versionName = "1.0" }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <queries>
+                  <intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.HOME"/></intent>
+              </queries>
+              <application android:label="@string/app_name" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <receiver android:name=".PetWidget" android:exported="true">
+                      <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE"/></intent-filter>
+                      <meta-data android:name="android.appwidget.provider" android:resource="@xml/pet_widget_info"/>
+                  </receiver>
+                  <service android:name=".PetAccess" android:exported="false"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
+                      <meta-data android:name="android.accessibilityservice" android:resource="@xml/access_config"/>
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <resources>
+              <string name="app_name">بيكسل بت</string>
+              <string name="widget_desc">مخلوق صغير يعيش على شاشتك الرئيسية</string>
+              <string name="access_desc">اختياري: يعرف أي تطبيق فتحته فقط (بدون قراءة محتواه) عشان يتفاعل مخلوقك معه</string>
+          </resources>
+          EOF
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/pet_widget_info.xml <<'EOF'
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+              android:minWidth="250dp"
+              android:minHeight="180dp"
+              android:targetCellWidth="4"
+              android:targetCellHeight="3"
+              android:updatePeriodMillis="1800000"
+              android:initialLayout="@layout/widget"
+              android:resizeMode="horizontal|vertical"
+              android:widgetCategory="home_screen"
+              android:description="@string/widget_desc"/>
+          EOF
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/access_config.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canRetrieveWindowContent="false"
+              android:notificationTimeout="300"
+              android:description="@string/access_desc"
+              android:accessibilityEventTypes="typeWindowStateChanged"/>
+          EOF
+          mkdir -p app/src/main/res/layout
+          cat > app/src/main/res/layout/widget.xml <<'EOF'
+          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent">
+              <ImageView
+                  android:id="@+id/img"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:scaleType="fitCenter"/>
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:orientation="vertical">
+                  <FrameLayout
+                      android:id="@+id/top"
+                      android:layout_width="match_parent"
+                      android:layout_height="0dp"
+                      android:layout_weight="1"/>
+                  <FrameLayout
+                      android:id="@+id/bottom"
+                      android:layout_width="match_parent"
+                      android:layout_height="0dp"
+                      android:layout_weight="1"/>
+              </LinearLayout>
+          </FrameLayout>
+          EOF
+          mkdir -p app/src/main/java/com/example/pixelpet
+          cat > app/src/main/java/com/example/pixelpet/Scene.kt <<'EOF'
+          package com.example.pixelpet
+
+          import android.graphics.Bitmap
+          import android.graphics.Canvas
+          import android.graphics.Paint
+
+          class Item(val kind: String, val x: Int, val y: Int)
+
+          class Frame(
+              val eyes: Int = Scene.E_OPEN,
+              val mouth: Int = Scene.M_SMILE,
+              val dx: Int = 0,
+              val dy: Int = 0,
+              val bubble: String = "",
+              val bdy: Int = 0
+          ) {
+              fun key(): String = "" + eyes + "|" + mouth + "|" + dx + "|" + dy + "|" + bubble + "|" + bdy
+          }
+
+          class Snap(
+              val type: Int, val color: Int, val hat: Int, val glasses: Int, val extra: Int,
+              val items: List<Item>, val hour: Int, val weather: Int, val temp: Int?,
+              val battery: Int, val charging: Boolean
+          ) {
+              fun withOverride(h: Int?, w: Int?) = Snap(type, color, hat, glasses, extra, items, h ?: hour, w ?: weather, temp, battery, charging)
+              fun key(): String = "" + type + "|" + color + "|" + hat + "|" + glasses + "|" + extra + "|" +
+                  items.joinToString(";") { it.kind + "," + it.x + "," + it.y } + "|" + hour + "|" + weather + "|" + temp + "|" + battery + "|" + charging
+          }
+
+          // مشهد بيكسل: غرفة + نافذة بالطقس + المخلوق + إكسسواراته
+          object Scene {
+              const val W = 22
+              const val H = 16
+              const val CELL = 16
+
+              const val E_OPEN = 0
+              const val E_BLINK = 1
+              const val E_HAPPY = 2
+              const val E_SLEEP = 3
+              const val E_WIDE = 4
+              const val E_ANGRY = 5
+              const val E_HALF = 6
+
+              const val M_NEUTRAL = 0
+              const val M_SMILE = 1
+              const val M_OPEN = 2
+              const val M_O = 3
+              const val M_FLAT = 4
+              const val M_SAD = 5
+
+              val COLORS = intArrayOf(
+                  C(0xFFF4A259), C(0xFF6FB1A0), C(0xFFE5707E), C(0xFF8CB369),
+                  C(0xFF7AA5D2), C(0xFFD4A5E8), C(0xFFF2D45C), C(0xFFB0B0B0)
+              )
+
+              private fun C(v: Long): Int = v.toInt()
+
+              fun size(kind: String): Pair<Int, Int> = when (kind) {
+                  "lamp" -> 3 to 6
+                  "plant" -> 3 to 5
+                  "rug" -> 8 to 2
+                  "poster" -> 4 to 5
+                  "ball" -> 2 to 2
+                  "books" -> 4 to 4
+                  else -> 2 to 2
+              }
+
+              private fun px(c: Canvas, p: Paint, x: Int, y: Int, w: Int, h: Int, col: Int, ox: Int = 0, oy: Int = 0) {
+                  p.color = col
+                  c.drawRect(((x + ox) * CELL).toFloat(), ((y + oy) * CELL).toFloat(),
+                      ((x + ox + w) * CELL).toFloat(), ((y + oy + h) * CELL).toFloat(), p)
+              }
+
+              fun idleFrame(s: Snap): Frame {
+                  val night = s.hour >= 22 || s.hour < 6
+                  return when {
+                      night -> Frame(E_SLEEP, M_NEUTRAL, 0, 0, "💤")
+                      s.battery in 0..14 && !s.charging -> Frame(E_HALF, M_SAD, 0, 0, "🔋")
+                      s.charging -> Frame(E_HAPPY, M_SMILE, 0, 0, "⚡")
+                      s.weather in 51..67 || s.weather in 80..82 || s.weather >= 95 -> Frame(E_OPEN, M_NEUTRAL, 0, 0, "☔")
+                      else -> Frame(E_OPEN, M_SMILE)
+                  }
+              }
+
+              fun render(s: Snap, f: Frame): Bitmap {
+                  val bmp = Bitmap.createBitmap(W * CELL, H * CELL, Bitmap.Config.ARGB_8888)
+                  val c = Canvas(bmp)
+                  val p = Paint().apply { isAntiAlias = false; style = Paint.Style.FILL }
+                  val night = s.hour >= 22 || s.hour < 6
+                  val evening = s.hour in 18..21
+                  px(c, p, 0, 0, W, H, if (night) C(0xFF1B2440) else if (evening) C(0xFFF6D5A5) else C(0xFFFDF3E1))
+                  px(c, p, 0, 14, W, 2, if (night) C(0xFF3A2E2A) else C(0xFFC8955A))
+                  window(c, p, s, night)
+                  for (it in s.items) if (it.kind == "rug") drawItem(c, p, it, night)
+                  for (it in s.items) if (it.kind != "rug") drawItem(c, p, it, night)
+                  creature(c, p, s, f)
+                  if (f.bubble.isNotEmpty()) {
+                      val tp = Paint(Paint.ANTI_ALIAS_FLAG)
+                      tp.textSize = CELL * 3.2f
+                      c.drawText(f.bubble, (3 + 12 + f.dx) * CELL.toFloat(), (3 + f.dy + f.bdy) * CELL.toFloat(), tp)
+                  }
+                  return bmp
+              }
+
+              private fun window(c: Canvas, p: Paint, s: Snap, night: Boolean) {
+                  val w = s.weather
+                  val rain = w in 51..67 || w in 80..82
+                  val snow = w in 71..77 || w in 85..86
+                  val storm = w >= 95
+                  val fog = w == 45 || w == 48
+                  val cloudy = w == 3 || w == 1 || w == 2
+                  val sky = when {
+                      night -> C(0xFF0B1030)
+                      rain || storm || fog || snow -> C(0xFF9AA5B1)
+                      else -> C(0xFF8FD3FF)
+                  }
+                  px(c, p, 1, 1, 6, 6, C(0xFF8B5A2B))
+                  px(c, p, 2, 2, 4, 4, sky)
+                  val white = C(0xFFFFFFFF)
+                  if (night) {
+                      px(c, p, 2, 2, 1, 1, white); px(c, p, 5, 4, 1, 1, white); px(c, p, 5, 2, 1, 1, white)
+                      if (!(rain || storm || snow || cloudy)) {
+                          px(c, p, 3, 3, 2, 2, C(0xFFFFF4C2)); px(c, p, 4, 3, 1, 1, sky)
+                      }
+                  } else if (!(rain || storm || snow || fog || w == 3)) {
+                      px(c, p, 3, 2, 2, 2, C(0xFFFFD54F))
+                  }
+                  if (cloudy || rain || snow || storm) {
+                      val cc = if (rain || storm || snow) C(0xFF6B7683) else white
+                      px(c, p, 3, 3, 2, 1, cc); px(c, p, 2, 4, 4, 1, cc)
+                  }
+                  if (fog) { px(c, p, 2, 3, 4, 1, C(0xFFD5D9DE)); px(c, p, 2, 5, 4, 1, C(0xFFD5D9DE)) }
+                  if (rain) { for (d in listOf(2 to 5, 4 to 5, 3 to 5, 5 to 5)) px(c, p, d.first, d.second, 1, 1, C(0xFF3E7CB1)) }
+                  if (snow) { for (d in listOf(2 to 5, 4 to 5, 3 to 4, 5 to 5)) px(c, p, d.first, d.second, 1, 1, white) }
+                  if (storm) { px(c, p, 3, 5, 1, 1, C(0xFFFFE600)); px(c, p, 4, 5, 1, 1, C(0xFFFFE600)) }
+                  val t = s.temp
+                  if (t != null) {
+                      val tp = Paint(Paint.ANTI_ALIAS_FLAG)
+                      tp.textSize = CELL * 1.5f
+                      tp.color = if (night) white else C(0xFF333333)
+                      c.drawText(t.toString() + "°", 1.3f * CELL, 8.8f * CELL, tp)
+                  }
+              }
+
+              private fun drawItem(c: Canvas, p: Paint, it: Item, night: Boolean) {
+                  val x = it.x
+                  val y = it.y
+                  when (it.kind) {
+                      "lamp" -> {
+                          if (night) {
+                              p.color = C(0x55FFD54F)
+                              c.drawCircle((x + 1.5f) * CELL, (y + 1f) * CELL, CELL * 4.5f, p)
+                          }
+                          px(c, p, x + 1, y + 2, 1, 3, C(0xFF777777)); px(c, p, x, y + 5, 3, 1, C(0xFF555555))
+                          px(c, p, x, y, 3, 2, C(0xFFFFC857))
+                      }
+                      "plant" -> {
+                          px(c, p, x + 1, y, 1, 3, C(0xFF4C9A4C)); px(c, p, x, y + 1, 1, 1, C(0xFF4C9A4C))
+                          px(c, p, x + 2, y, 1, 1, C(0xFF4C9A4C)); px(c, p, x + 2, y + 1, 1, 1, C(0xFF4C9A4C))
+                          px(c, p, x, y + 3, 3, 2, C(0xFFA0522D))
+                      }
+                      "rug" -> {
+                          px(c, p, x, y, 8, 2, C(0xFFB5535B)); px(c, p, x + 1, y, 6, 1, C(0xFFE8A0A5))
+                      }
+                      "poster" -> {
+                          px(c, p, x, y, 4, 5, C(0xFF5A4636)); px(c, p, x + 1, y + 1, 2, 3, C(0xFFFFF4DA))
+                          px(c, p, x + 1, y + 1, 1, 1, C(0xFF3E7CB1)); px(c, p, x + 1, y + 2, 2, 1, C(0xFFD9534F))
+                      }
+                      "ball" -> {
+                          px(c, p, x, y, 2, 2, C(0xFFD9534F)); px(c, p, x, y, 1, 1, C(0xFFFFFFFF))
+                      }
+                      "books" -> {
+                          px(c, p, x, y + 3, 4, 1, C(0xFF8B5A2B)); px(c, p, x, y + 1, 1, 2, C(0xFF3E7CB1))
+                          px(c, p, x + 1, y, 1, 3, C(0xFFD9534F)); px(c, p, x + 2, y + 1, 1, 2, C(0xFF4C9A4C))
+                          px(c, p, x + 3, y + 2, 1, 1, C(0xFFFFC857))
+                      }
+                  }
+              }
+
+              private fun eyes(c: Canvas, p: Paint, ox: Int, oy: Int, e: Int, y: Int) {
+                  val d = C(0xFF222222)
+                  val w = C(0xFFFFFFFF)
+                  for ((i, x) in listOf(5, 9).withIndex()) {
+                      when (e) {
+                          E_OPEN -> { px(c, p, x, y, 2, 2, d, ox, oy); px(c, p, x, y, 1, 1, w, ox, oy) }
+                          E_BLINK, E_SLEEP, E_HALF -> px(c, p, x, y + 1, 2, 1, d, ox, oy)
+                          E_HAPPY -> if (i == 0) {
+                              px(c, p, x, y + 1, 1, 1, d, ox, oy); px(c, p, x + 1, y, 1, 1, d, ox, oy)
+                          } else {
+                              px(c, p, x, y, 1, 1, d, ox, oy); px(c, p, x + 1, y + 1, 1, 1, d, ox, oy)
+                          }
+                          E_WIDE -> { px(c, p, x, y - 1, 2, 3, d, ox, oy); px(c, p, x, y - 1, 1, 1, w, ox, oy) }
+                          E_ANGRY -> { px(c, p, x, y, 2, 2, d, ox, oy); px(c, p, x, y - 1, 2, 1, d, ox, oy) }
+                      }
+                  }
+              }
+
+              private fun mouth(c: Canvas, p: Paint, ox: Int, oy: Int, m: Int, y: Int) {
+                  val d = C(0xFF222222)
+                  val x = 7
+                  when (m) {
+                      M_NEUTRAL -> px(c, p, x, y, 2, 1, d, ox, oy)
+                      M_SMILE -> { px(c, p, x - 1, y, 1, 1, d, ox, oy); px(c, p, x, y + 1, 2, 1, d, ox, oy); px(c, p, x + 2, y, 1, 1, d, ox, oy) }
+                      M_OPEN -> { px(c, p, x, y, 2, 2, d, ox, oy); px(c, p, x, y + 1, 2, 1, C(0xFFE5707E), ox, oy) }
+                      M_O -> px(c, p, x, y, 2, 2, d, ox, oy)
+                      M_FLAT -> px(c, p, x - 1, y, 4, 1, d, ox, oy)
+                      M_SAD -> { px(c, p, x - 1, y + 1, 1, 1, d, ox, oy); px(c, p, x, y, 2, 1, d, ox, oy); px(c, p, x + 2, y + 1, 1, 1, d, ox, oy) }
+                  }
+              }
+
+              private fun creature(c: Canvas, p: Paint, s: Snap, f: Frame) {
+                  val ox = 3 + f.dx
+                  val oy = f.dy
+                  val col = COLORS[s.color.coerceIn(0, COLORS.size - 1)]
+                  fun q(x: Int, y: Int, w: Int, h: Int, cc: Int) = px(c, p, x, y, w, h, cc, ox, oy)
+                  var eyeY = 5
+                  var mouthY = 8
+                  var hatY = 4
+                  var neckY = 10
+                  when (s.type) {
+                      0 -> { // قطة
+                          q(4, 2, 1, 2, col); q(5, 3, 1, 1, col); q(11, 2, 1, 2, col); q(10, 3, 1, 1, col)
+                          q(4, 4, 8, 6, col); q(5, 10, 6, 4, col); q(5, 14, 2, 1, col); q(9, 14, 2, 1, col)
+                          q(11, 12, 3, 1, col); q(13, 9, 1, 4, col)
+                          q(7, 7, 2, 1, C(0xFFE5707E))
+                      }
+                      1 -> { // روبوت
+                          eyeY = 4; mouthY = 6; hatY = 3; neckY = 9
+                          q(8, 1, 1, 2, C(0xFF777777)); q(7, 0, 3, 1, C(0xFFD9534F))
+                          q(4, 3, 8, 6, col); q(5, 9, 6, 5, col); q(3, 10, 2, 3, col); q(11, 10, 2, 3, col)
+                          q(5, 14, 2, 2, col); q(9, 14, 2, 2, col); q(7, 11, 2, 2, C(0xFFFFE066))
+                      }
+                      2 -> { // نبتة
+                          eyeY = 10; mouthY = 12; hatY = 4; neckY = -9
+                          q(8, 4, 1, 5, C(0xFF4C9A4C)); q(5, 5, 3, 2, C(0xFF4C9A4C)); q(9, 6, 3, 2, C(0xFF4C9A4C))
+                          q(7, 2, 3, 2, col); q(8, 1, 1, 1, col); q(8, 2, 1, 1, C(0xFFFFE066))
+                          q(4, 9, 8, 6, C(0xFFA0522D)); q(4, 9, 8, 1, C(0xFF5A3A22))
+                      }
+                      else -> { // شخصية بيكسل
+                          eyeY = 5; mouthY = 7; hatY = 3; neckY = 9
+                          q(4, 4, 8, 5, C(0xFFF1C27D)); q(4, 3, 8, 2, C(0xFF4A3426))
+                          q(5, 9, 6, 4, col); q(3, 9, 2, 4, C(0xFFF1C27D)); q(11, 9, 2, 4, C(0xFFF1C27D))
+                          q(5, 13, 2, 3, C(0xFF34495E)); q(9, 13, 2, 3, C(0xFF34495E))
+                      }
+                  }
+                  eyes(c, p, ox, oy, f.eyes, eyeY)
+                  mouth(c, p, ox, oy, f.mouth, mouthY)
+                  // إكسسوار الرقبة
+                  if (neckY >= 0) {
+                      if (s.extra == 1) {
+                          q(6, neckY, 1, 2, C(0xFFD9534F)); q(7, neckY, 2, 2, C(0xFF8B1E1E)); q(9, neckY, 1, 2, C(0xFFD9534F))
+                      } else if (s.extra == 2) {
+                          q(5, neckY, 6, 1, C(0xFF3E7CB1)); q(9, neckY + 1, 1, 2, C(0xFF3E7CB1))
+                      }
+                  }
+                  // النظارات
+                  val dark = C(0xFF111111)
+                  if (s.glasses == 1) {
+                      for (x in listOf(5, 9)) {
+                          q(x - 1, eyeY - 1, 4, 1, dark); q(x - 1, eyeY + 2, 4, 1, dark)
+                          q(x - 1, eyeY, 1, 2, dark); q(x + 2, eyeY, 1, 2, dark)
+                      }
+                  } else if (s.glasses == 2) {
+                      for (x in listOf(5, 9)) { q(x - 1, eyeY, 4, 2, dark); q(x, eyeY, 1, 1, C(0xFF777777)) }
+                      q(4, eyeY, 8, 1, dark)
+                  }
+                  // القبعة
+                  val ay = hatY
+                  when (s.hat) {
+                      1 -> { q(5, ay - 1, 6, 1, C(0xFFD9534F)); q(6, ay - 2, 4, 1, C(0xFFFFE066)); q(7, ay - 3, 2, 1, C(0xFFD9534F)); q(7, ay - 4, 2, 1, C(0xFFFFFFFF)) }
+                      2 -> { q(4, ay - 1, 8, 1, C(0xFF111111)); q(5, ay - 4, 6, 3, C(0xFF111111)); q(5, ay - 2, 6, 1, C(0xFFD9534F)) }
+                      3 -> {
+                          q(5, ay - 2, 6, 2, C(0xFFFFC857)); q(5, ay - 3, 1, 1, C(0xFFFFC857)); q(7, ay - 3, 2, 1, C(0xFFFFC857))
+                          q(10, ay - 3, 1, 1, C(0xFFFFC857)); q(7, ay - 2, 2, 1, C(0xFFD9534F))
+                      }
+                  }
+              }
+          }
+          EOF
+          mkdir -p app/src/main/java/com/example/pixelpet
+          cat > app/src/main/java/com/example/pixelpet/Reactions.kt <<'EOF'
+          package com.example.pixelpet
+
+          // تفاعلات المخلوق: سلاسل إطارات قصيرة تشتغل بعد الضغط أو عند فتح تطبيق
+          object Reactions {
+              fun laugh(): List<Frame> = (0 until 10).map { i ->
+                  Frame(Scene.E_HAPPY, Scene.M_OPEN, 0, if (i % 2 == 0) -1 else 0, if (i < 9) "😂" else "")
+              }
+
+              fun heart(): List<Frame> = (0 until 9).map { i ->
+                  Frame(Scene.E_HAPPY, Scene.M_SMILE, 0, 0, if (i < 8) "❤️" else "", -(i / 3))
+              }
+
+              fun surprise(): List<Frame> = listOf(
+                  Frame(Scene.E_WIDE, Scene.M_O, 0, -2, "❗"), Frame(Scene.E_WIDE, Scene.M_O, 0, -3, "❗"),
+                  Frame(Scene.E_WIDE, Scene.M_O, 0, -2, "❗"), Frame(Scene.E_WIDE, Scene.M_O, 0, 0, "❗"),
+                  Frame(Scene.E_OPEN, Scene.M_SMILE), Frame(Scene.E_BLINK, Scene.M_SMILE), Frame(Scene.E_OPEN, Scene.M_SMILE)
+              )
+
+              fun jump(): List<Frame> = listOf(-2, -3, -3, -2, 0, -2, -3, -2, 0).map {
+                  Frame(Scene.E_HAPPY, Scene.M_SMILE, 0, it, "✨")
+              }
+
+              fun dance(b: String = "🎵"): List<Frame> = listOf(-1, 0, 1, 0, -1, 0, 1, 0, -1, 0).mapIndexed { i, dx ->
+                  Frame(Scene.E_HAPPY, Scene.M_OPEN, dx, if (i % 2 == 0) -1 else 0, b)
+              }
+
+              fun angry(): List<Frame> = listOf(-1, 1, -1, 1, -1, 1, 0, 0).map {
+                  Frame(Scene.E_ANGRY, Scene.M_FLAT, it, 0, "💢")
+              }
+
+              fun hold(eyes: Int, mouth: Int, bubble: String, n: Int = 12): List<Frame> =
+                  (0 until n).map { Frame(eyes, mouth, 0, 0, bubble) }
+
+              fun blink(): List<Frame> = listOf(
+                  Frame(Scene.E_BLINK, Scene.M_SMILE), Frame(Scene.E_OPEN, Scene.M_SMILE),
+                  Frame(Scene.E_BLINK, Scene.M_SMILE), Frame(Scene.E_OPEN, Scene.M_SMILE)
+              )
+
+              // حسب اختيارك لنوع الحركة في التطبيق (0 عشوائي، 1 قفزة، 2 رقص، 3 قلوب)
+              fun forMotion(m: Int): List<Frame> = when (m) {
+                  1 -> jump()
+                  2 -> dance()
+                  3 -> heart()
+                  else -> listOf(laugh(), heart(), surprise(), blink(), jump()).random()
+              }
+
+              // تفاعل مع التطبيق اللي انفتح
+              fun forApp(cat: String): List<Frame> = when (cat) {
+                  "home" -> hold(Scene.E_HAPPY, Scene.M_SMILE, "👋", 8)
+                  "video" -> hold(Scene.E_WIDE, Scene.M_SMILE, "🍿", 14)
+                  "music" -> dance("🎵")
+                  "chat" -> hold(Scene.E_OPEN, Scene.M_SMILE, "💬", 10)
+                  "camera" -> hold(Scene.E_HAPPY, Scene.M_OPEN, "📸", 10)
+                  "game" -> dance("🎮")
+                  "maps" -> hold(Scene.E_OPEN, Scene.M_SMILE, "🗺️", 10)
+                  "web" -> hold(Scene.E_WIDE, Scene.M_NEUTRAL, "🔎", 10)
+                  "settings" -> hold(Scene.E_OPEN, Scene.M_O, "🔧", 10)
+                  else -> blink()
+              }
+          }
+          EOF
+          mkdir -p app/src/main/java/com/example/pixelpet
+          cat > app/src/main/java/com/example/pixelpet/Store.kt <<'EOF'
+          package com.example.pixelpet
+
+          import android.content.Context
+          import android.content.Intent
+          import android.content.IntentFilter
+          import android.os.BatteryManager
+          import java.util.Calendar
+
+          object Store {
+              private const val DEFAULT_ITEMS = "lamp,18,8;rug,7,14;books,1,10"
+
+              fun sp(c: Context) = c.getSharedPreferences("pet", Context.MODE_PRIVATE)
+              fun int(c: Context, k: String, d: Int = 0): Int = sp(c).getInt(k, d)
+              fun setInt(c: Context, k: String, v: Int) { sp(c).edit().putInt(k, v).apply() }
+              fun str(c: Context, k: String): String = sp(c).getString(k, "") ?: ""
+              fun setStr(c: Context, k: String, v: String) { sp(c).edit().putString(k, v).apply() }
+
+              fun parseItems(s: String): List<Item> = s.split(";").mapNotNull {
+                  val p = it.split(",")
+                  if (p.size == 3) {
+                      val x = p[1].toIntOrNull()
+                      val y = p[2].toIntOrNull()
+                      if (x != null && y != null) Item(p[0], x, y) else null
+                  } else null
+              }
+
+              fun items(c: Context): List<Item> = parseItems(sp(c).getString("items", null) ?: DEFAULT_ITEMS)
+
+              fun setItems(c: Context, l: List<Item>) {
+                  setStr(c, "items", l.joinToString(";") { it.kind + "," + it.x + "," + it.y })
+              }
+
+              fun snap(c: Context): Snap {
+                  val b = c.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                  val level = if (b != null) b.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) * 100 / maxOf(1, b.getIntExtra(BatteryManager.EXTRA_SCALE, 100)) else 100
+                  val st = b?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+                  val charging = st == BatteryManager.BATTERY_STATUS_CHARGING || st == BatteryManager.BATTERY_STATUS_FULL
+                  val temp = int(c, "temp", -99)
+                  return Snap(
+                      int(c, "type"), int(c, "color"), int(c, "hat"), int(c, "glasses"), int(c, "extra"), items(c),
+                      Calendar.getInstance().get(Calendar.HOUR_OF_DAY), int(c, "wcode", -1),
+                      if (temp == -99) null else temp, level, charging
+                  )
+              }
+          }
+          EOF
+          mkdir -p app/src/main/java/com/example/pixelpet
+          cat > app/src/main/java/com/example/pixelpet/Weather.kt <<'EOF'
+          package com.example.pixelpet
+
+          import android.content.Context
+          import android.net.Uri
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+
+          // طقس مجاني من Open-Meteo (بدون مفتاح). تحتاج اسم مدينة تكتبه في التطبيق
+          object Weather {
+              private fun httpGet(url: String): String {
+                  val c = URL(url).openConnection() as HttpURLConnection
+                  c.connectTimeout = 8000
+                  c.readTimeout = 8000
+                  c.setRequestProperty("User-Agent", "PixelPet/1.0")
+                  return c.inputStream.bufferedReader().use { it.readText() }
+              }
+
+              fun refresh(ctx: Context, force: Boolean): String {
+                  val city = Store.str(ctx, "city")
+                  if (city.isEmpty()) return "اكتب اسم مدينتك أول"
+                  val last = Store.str(ctx, "wtime").toLongOrNull() ?: 0L
+                  if (!force && System.currentTimeMillis() - last < 25 * 60 * 1000L) return "الطقس محدّث"
+                  return try {
+                      var lat = Store.str(ctx, "lat")
+                      var lon = Store.str(ctx, "lon")
+                      if (lat.isEmpty() || lon.isEmpty() || Store.str(ctx, "geocity") != city) {
+                          val g = JSONObject(httpGet("https://geocoding-api.open-meteo.com/v1/search?count=1&language=ar&format=json&name=" + Uri.encode(city)))
+                          val r = g.optJSONArray("results")?.optJSONObject(0) ?: return "ما لقيت مدينة اسمها " + city
+                          lat = r.getDouble("latitude").toString()
+                          lon = r.getDouble("longitude").toString()
+                          Store.setStr(ctx, "lat", lat)
+                          Store.setStr(ctx, "lon", lon)
+                          Store.setStr(ctx, "geocity", city)
+                      }
+                      val f = JSONObject(httpGet("https://api.open-meteo.com/v1/forecast?current=temperature_2m,weather_code&timezone=auto&latitude=" + lat + "&longitude=" + lon))
+                      val cur = f.getJSONObject("current")
+                      val code = cur.getInt("weather_code")
+                      val temp = Math.round(cur.getDouble("temperature_2m")).toInt()
+                      Store.setInt(ctx, "wcode", code)
+                      Store.setInt(ctx, "temp", temp)
+                      Store.setStr(ctx, "wtime", System.currentTimeMillis().toString())
+                      "تمام ✅ الحرارة " + temp + " درجة"
+                  } catch (e: Exception) { "فشل الاتصال بالإنترنت" }
+              }
+          }
+          EOF
+          mkdir -p app/src/main/java/com/example/pixelpet
+          cat > app/src/main/java/com/example/pixelpet/PetWidget.kt <<'EOF'
+          package com.example.pixelpet
+
+          import android.app.PendingIntent
+          import android.appwidget.AppWidgetManager
+          import android.appwidget.AppWidgetProvider
+          import android.content.ComponentName
+          import android.content.Context
+          import android.content.Intent
+          import android.widget.RemoteViews
+
+          class PetWidget : AppWidgetProvider() {
+              companion object {
+                  const val ACTION_TAP = "com.example.pixelpet.TAP"
+                  const val ACTION_APP = "com.example.pixelpet.APP"
+
+                  private fun pi(ctx: Context, zone: String, req: Int): PendingIntent =
+                      PendingIntent.getBroadcast(
+                          ctx, req,
+                          Intent(ctx, PetWidget::class.java).setAction(ACTION_TAP).putExtra("zone", zone),
+                          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                      )
+
+                  fun push(ctx: Context, snap: Snap, f: Frame) {
+                      val mgr = AppWidgetManager.getInstance(ctx)
+                      val ids = mgr.getAppWidgetIds(ComponentName(ctx, PetWidget::class.java))
+                      if (ids.isEmpty()) return
+                      val bmp = Scene.render(snap, f)
+                      for (id in ids) {
+                          val rv = RemoteViews(ctx.packageName, R.layout.widget)
+                          rv.setImageViewBitmap(R.id.img, bmp)
+                          rv.setOnClickPendingIntent(R.id.top, pi(ctx, "top", 1))
+                          rv.setOnClickPendingIntent(R.id.bottom, pi(ctx, "bottom", 2))
+                          mgr.updateAppWidget(id, rv)
+                      }
+                  }
+
+                  fun refreshAll(ctx: Context) {
+                      val app = ctx.applicationContext
+                      Thread {
+                          try {
+                              val s = Store.snap(app)
+                              push(app, s, Scene.idleFrame(s))
+                          } catch (e: Exception) {}
+                      }.start()
+                  }
+              }
+
+              override fun onUpdate(ctx: Context, mgr: AppWidgetManager, ids: IntArray) {
+                  val pr = goAsync()
+                  Thread {
+                      try {
+                          Weather.refresh(ctx, false)
+                          val s = Store.snap(ctx)
+                          push(ctx, s, Scene.idleFrame(s))
+                      } catch (e: Exception) {}
+                      pr.finish()
+                  }.start()
+              }
+
+              override fun onReceive(ctx: Context, intent: Intent) {
+                  super.onReceive(ctx, intent)
+                  when (intent.action) {
+                      ACTION_TAP -> animate(ctx, tapFrames(ctx, intent.getStringExtra("zone") ?: "top"))
+                      ACTION_APP -> animate(ctx, Reactions.forApp(intent.getStringExtra("cat") ?: ""))
+                  }
+              }
+
+              // ضغط متكرر بسرعة يزعّل المخلوق
+              private fun tapFrames(ctx: Context, zone: String): List<Frame> {
+                  val now = System.currentTimeMillis()
+                  val recent = Store.str(ctx, "taps").split(",").mapNotNull { it.toLongOrNull() }.filter { now - it < 8000 } + now
+                  Store.setStr(ctx, "taps", recent.takeLast(8).joinToString(","))
+                  if (recent.size >= 6) return Reactions.angry()
+                  val m = Store.int(ctx, "motion")
+                  return if (zone == "bottom" && m == 0) Reactions.dance("😄") else Reactions.forMotion(m)
+              }
+
+              private fun animate(ctx: Context, frames: List<Frame>) {
+                  val pr = goAsync()
+                  Thread {
+                      try {
+                          val snap = Store.snap(ctx)
+                          for (f in frames) {
+                              push(ctx, snap, f)
+                              Thread.sleep(230)
+                          }
+                          push(ctx, snap, Scene.idleFrame(snap))
+                      } catch (e: Exception) {}
+                      pr.finish()
+                  }.start()
+              }
+          }
+          EOF
+          mkdir -p app/src/main/java/com/example/pixelpet
+          cat > app/src/main/java/com/example/pixelpet/PetAccess.kt <<'EOF'
+          package com.example.pixelpet
+
+          import android.accessibilityservice.AccessibilityService
+          import android.content.Intent
+          import android.view.accessibility.AccessibilityEvent
+
+          // اختياري: يعرف بس اسم التطبيق اللي انفتح (بدون قراءة أي محتوى) عشان المخلوق يتفاعل
+          class PetAccess : AccessibilityService() {
+              private var lastPkg = ""
+              private var lastTime = 0L
+
+              override fun onAccessibilityEvent(e: AccessibilityEvent?) {
+                  if (e == null || e.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+                  val pkg = e.packageName?.toString() ?: return
+                  if (pkg == lastPkg || pkg == packageName || pkg == "com.android.systemui") return
+                  lastPkg = pkg
+                  val now = System.currentTimeMillis()
+                  if (now - lastTime < 5000) return
+                  val cat = category(pkg) ?: return
+                  lastTime = now
+                  sendBroadcast(Intent(this, PetWidget::class.java).setAction(PetWidget.ACTION_APP).putExtra("cat", cat))
+              }
+
+              override fun onInterrupt() {}
+
+              private fun category(pkg: String): String? {
+                  val p = pkg.lowercase()
+                  val home = packageManager.resolveActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0)?.activityInfo?.packageName
+                  fun any(vararg w: String) = w.any { p.contains(it) }
+                  return when {
+                      p == home -> "home"
+                      any("music", "spotify", "soundcloud", "anghami", "deezer", "podcast") -> "music"
+                      any("youtube", "netflix", "video", "vlc", "mxplayer", "hotstar", "shahid", "primevideo", "disney") -> "video"
+                      any("whatsapp", "telegram", "messenger", "messaging", "mms", "sms", "signal", "discord") -> "chat"
+                      any("camera") -> "camera"
+                      any("game", "supercell", "roblox", "minecraft", "pubg", "freefire", "mojang") -> "game"
+                      any("maps") -> "maps"
+                      any("chrome", "browser", "firefox", "opera") -> "web"
+                      any("settings") -> "settings"
+                      else -> null
+                  }
+              }
+          }
+          EOF
+          mkdir -p app/src/main/java/com/example/pixelpet
+          cat > app/src/main/java/com/example/pixelpet/RoomView.kt <<'EOF'
+          package com.example.pixelpet
+
+          import android.content.Context
+          import android.graphics.Bitmap
+          import android.graphics.Canvas
+          import android.graphics.Paint
+          import android.graphics.RectF
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.MotionEvent
+          import android.view.View
+
+          // معاينة حيّة للغرفة: المخلوق يرمش ويتفاعل، وتقدر تبني الغرفة بالضغط عليها
+          class RoomView(private val ctx: Context) : View(ctx) {
+              var selected: String? = null
+              var hourOverride: Int? = null
+              var weatherOverride: Int? = null
+              var onChanged: (() -> Unit)? = null
+
+              private var snap: Snap = Store.snap(ctx)
+              private var bmp: Bitmap? = null
+              private var key = ""
+              private var tick = 0
+              private val queue = mutableListOf<Frame>()
+              private val h = Handler(Looper.getMainLooper())
+              private val paint = Paint().apply { isFilterBitmap = false }
+              private val loop = object : Runnable {
+                  override fun run() {
+                      step()
+                      h.postDelayed(this, 230)
+                  }
+              }
+
+              override fun onAttachedToWindow() {
+                  super.onAttachedToWindow()
+                  h.post(loop)
+              }
+
+              override fun onDetachedFromWindow() {
+                  h.removeCallbacks(loop)
+                  super.onDetachedFromWindow()
+              }
+
+              fun reload() {
+                  snap = Store.snap(ctx)
+                  key = ""
+              }
+
+              private fun effective(): Snap = snap.withOverride(hourOverride, weatherOverride)
+
+              private fun step() {
+                  tick++
+                  val s = effective()
+                  val f = if (queue.isNotEmpty()) queue.removeAt(0) else {
+                      val base = Scene.idleFrame(s)
+                      if (tick % 14 == 0 && base.eyes == Scene.E_OPEN) Frame(Scene.E_BLINK, base.mouth, base.dx, base.dy, base.bubble, base.bdy) else base
+                  }
+                  val k = s.key() + "#" + f.key()
+                  if (k != key) {
+                      key = k
+                      bmp = Scene.render(s, f)
+                      invalidate()
+                  }
+              }
+
+              private fun dst(b: Bitmap): RectF {
+                  val sc = minOf(width.toFloat() / b.width, height.toFloat() / b.height)
+                  val w = b.width * sc
+                  val hh = b.height * sc
+                  val l = (width - w) / 2f
+                  val t = (height - hh) / 2f
+                  return RectF(l, t, l + w, t + hh)
+              }
+
+              override fun onDraw(canvas: Canvas) {
+                  val b = bmp ?: return
+                  canvas.drawBitmap(b, null, dst(b), paint)
+              }
+
+              override fun onTouchEvent(e: MotionEvent): Boolean {
+                  if (e.action != MotionEvent.ACTION_UP) return true
+                  val b = bmp ?: return true
+                  val r = dst(b)
+                  val gx = ((e.x - r.left) / r.width() * Scene.W).toInt()
+                  val gy = ((e.y - r.top) / r.height() * Scene.H).toInt()
+                  if (gx < 0 || gy < 0 || gx >= Scene.W || gy >= Scene.H) return true
+                  val sel = selected
+                  if (sel != null) {
+                      val items = Store.items(ctx).toMutableList()
+                      val hit = items.firstOrNull {
+                          val sz = Scene.size(it.kind)
+                          gx >= it.x && gx < it.x + sz.first && gy >= it.y && gy < it.y + sz.second
+                      }
+                      if (hit != null) {
+                          items.remove(hit)
+                      } else if (items.size < 14) {
+                          val sz = Scene.size(sel)
+                          val x = (gx - sz.first / 2).coerceIn(0, Scene.W - sz.first)
+                          val y = (gy - sz.second / 2).coerceIn(0, Scene.H - sz.second)
+                          items.add(Item(sel, x, y))
+                      }
+                      Store.setItems(ctx, items)
+                      reload()
+                      step()
+                      onChanged?.invoke()
+                  } else {
+                      queue.addAll(Reactions.forMotion(Store.int(ctx, "motion")))
+                  }
+                  return true
+              }
+          }
+          EOF
+          mkdir -p app/src/main/java/com/example/pixelpet
+          cat > app/src/main/java/com/example/pixelpet/MainActivity.kt <<'EOF'
+          package com.example.pixelpet
+
+          import android.app.Activity
+          import android.appwidget.AppWidgetManager
+          import android.content.ComponentName
+          import android.content.Intent
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.ViewGroup
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.HorizontalScrollView
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+              private lateinit var room: RoomView
+              private lateinit var col: LinearLayout
+              private val hours = listOf(null, 23, 12)
+              private var hourIdx = 0
+              private val weathers = listOf(null, 0, 3, 61, 71, 95)
+              private var weatherIdx = 0
+
+              private fun changed() {
+                  room.reload()
+                  PetWidget.refreshAll(this)
+              }
+
+              // صف أزرار لاختيار قيمة محفوظة
+              private fun chips(title: String, opts: List<String>, key: String, colors: IntArray? = null) {
+                  val ctx = this
+                  col.addView(TextView(ctx).apply { text = title; textSize = 16f; setPadding(0, 28, 0, 4) })
+                  val row = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+                  col.addView(HorizontalScrollView(ctx).apply { addView(row) })
+                  val btns = mutableListOf<Button>()
+                  fun refresh() {
+                      val cur = Store.int(ctx, key)
+                      btns.forEachIndexed { i, b ->
+                          b.text = if (colors != null) (if (i == cur) "✓" else "") else (if (i == cur) "✓ " else "") + opts[i]
+                      }
+                  }
+                  for (i in opts.indices) {
+                      val b = Button(ctx)
+                      if (colors != null) b.setBackgroundColor(colors[i])
+                      b.setOnClickListener {
+                          Store.setInt(ctx, key, i)
+                          refresh()
+                          changed()
+                      }
+                      btns.add(b)
+                      row.addView(b)
+                  }
+                  refresh()
+              }
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  val d = resources.displayMetrics.density
+                  col = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding((16 * d).toInt(), (40 * d).toInt(), (16 * d).toInt(), (24 * d).toInt())
+                  }
+                  col.addView(TextView(this).apply { text = "بيكسل بت 🐾"; textSize = 26f })
+                  room = RoomView(this)
+                  col.addView(room, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (250 * d).toInt()))
+                  col.addView(TextView(this).apply { text = "اضغط على المخلوق عشان يتفاعل 😄"; textSize = 13f })
+
+                  chips("المخلوق", listOf("قطة 🐱", "روبوت 🤖", "نبتة 🌱", "شخصية بيكسل 🧑"), "type")
+                  chips("اللون", List(Scene.COLORS.size) { "" }, "color", Scene.COLORS)
+                  chips("القبعة", listOf("بدون", "قبعة حفلة", "قبعة عالية", "تاج 👑"), "hat")
+                  chips("النظارات", listOf("بدون", "دائرية", "شمسية 😎"), "glasses")
+                  chips("إكسسوار", listOf("بدون", "ربطة عنق", "وشاح"), "extra")
+                  chips("حركته لما تضغط عليه", listOf("عشوائي", "قفزة", "رقص", "قلوب"), "motion")
+
+                  // بناء الغرفة
+                  col.addView(TextView(this).apply { text = "ابنِ غرفته 🏠 (اختر قطعة ثم اضغط على الغرفة فوق. اضغط على قطعة موجودة لحذفها)"; textSize = 16f; setPadding(0, 28, 0, 4) })
+                  val kinds = listOf("lamp" to "مصباح", "plant" to "نبتة", "rug" to "سجادة", "poster" to "لوحة", "ball" to "كرة", "books" to "كتب")
+                  val prow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  col.addView(HorizontalScrollView(this).apply { addView(prow) })
+                  val pbtns = mutableListOf<Button>()
+                  fun prefresh() { pbtns.forEachIndexed { i, bt -> bt.text = (if (room.selected == kinds[i].first) "✓ " else "") + kinds[i].second } }
+                  for (i in kinds.indices) {
+                      val bt = Button(this)
+                      bt.setOnClickListener {
+                          room.selected = if (room.selected == kinds[i].first) null else kinds[i].first
+                          prefresh()
+                      }
+                      pbtns.add(bt)
+                      prow.addView(bt)
+                  }
+                  prefresh()
+                  room.onChanged = { PetWidget.refreshAll(this) }
+                  col.addView(Button(this).apply {
+                      text = "مسح الغرفة"
+                      setOnClickListener { Store.setItems(this@MainActivity, emptyList()); changed() }
+                  })
+
+                  // الطقس
+                  col.addView(TextView(this).apply { text = "الطقس 🌦️"; textSize = 16f; setPadding(0, 28, 0, 4) })
+                  val city = EditText(this).apply { hint = "اسم مدينتك (مثال: رام الله)"; setText(Store.str(this@MainActivity, "city")) }
+                  col.addView(city)
+                  col.addView(Button(this).apply {
+                      text = "احفظ المدينة وحدّث الطقس"
+                      setOnClickListener {
+                          Store.setStr(this@MainActivity, "city", city.text.toString().trim())
+                          Toast.makeText(this@MainActivity, "جاري التحديث...", Toast.LENGTH_SHORT).show()
+                          Thread {
+                              val r = Weather.refresh(this@MainActivity, true)
+                              runOnUiThread {
+                                  Toast.makeText(this@MainActivity, r, Toast.LENGTH_LONG).show()
+                                  changed()
+                              }
+                          }.start()
+                      }
+                  })
+                  col.addView(Button(this).apply {
+                      text = "جرّب: ليل / نهار 🌙"
+                      setOnClickListener { hourIdx = (hourIdx + 1) % hours.size; room.hourOverride = hours[hourIdx]; room.reload() }
+                  })
+                  col.addView(Button(this).apply {
+                      text = "جرّب: طقس مختلف ☀️🌧️❄️"
+                      setOnClickListener { weatherIdx = (weatherIdx + 1) % weathers.size; room.weatherOverride = weathers[weatherIdx]; room.reload() }
+                  })
+
+                  // الويدجت
+                  col.addView(TextView(this).apply { text = "على الشاشة الرئيسية"; textSize = 16f; setPadding(0, 28, 0, 4) })
+                  col.addView(Button(this).apply {
+                      text = "ضيف المخلوق للشاشة الرئيسية 📌"
+                      setOnClickListener {
+                          val mgr = AppWidgetManager.getInstance(this@MainActivity)
+                          if (Build.VERSION.SDK_INT >= 26 && mgr.isRequestPinAppWidgetSupported) {
+                              mgr.requestPinAppWidget(ComponentName(this@MainActivity, PetWidget::class.java), null, null)
+                          } else {
+                              Toast.makeText(this@MainActivity, "اضغط مطولاً على الشاشة الرئيسية ← الويدجت ← بيكسل بت", Toast.LENGTH_LONG).show()
+                          }
+                      }
+                  })
+                  col.addView(Button(this).apply {
+                      text = "تفاعل المخلوق مع التطبيقات (اختياري)"
+                      setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                  })
+                  col.addView(TextView(this).apply {
+                      text = "الخيار الأخير يخلي المخلوق يعرف اسم التطبيق اللي فتحته بس (مثل يوتيوب أو واتساب) ويتفاعل معه، بدون ما يقرأ أي محتوى."
+                      textSize = 12f
+                  })
+
+                  val sv = ScrollView(this)
+                  sv.addView(col)
+                  setContentView(sv)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  PetWidget.refreshAll(this)
+              }
+          }
+          EOF
+      - run: gradle assembleDebug
+        working-directory: pixelpet
+      - uses: actions/upload-artifact@v4
+        with: { name: PixelPet-apk, path: pixelpet/app/build/outputs/apk/debug/app-debug.apk }
